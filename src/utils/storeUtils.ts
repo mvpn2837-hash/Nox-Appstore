@@ -110,24 +110,40 @@ export function compressLogoToDataUrl(file: File): Promise<string> {
       const img = new Image();
       img.onerror = () => reject(new Error('Image ဖိုင် မမှန်ကန်ပါ။'));
       img.onload = () => {
-        const size = 160;
-        const canvas = document.createElement('canvas');
-        canvas.width = size;
-        canvas.height = size;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Canvas context မရရှိပါ။'));
-          return;
+        const drawAtSize = (targetSize: number, quality: number): string => {
+          const canvas = document.createElement('canvas');
+          canvas.width = targetSize;
+          canvas.height = targetSize;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('Canvas context မရရှိပါ။');
+          }
+          const scale = Math.max(targetSize / img.width, targetSize / img.height);
+          const drawW = img.width * scale;
+          const drawH = img.height * scale;
+          const offsetX = (targetSize - drawW) / 2;
+          const offsetY = (targetSize - drawH) / 2;
+          ctx.clearRect(0, 0, targetSize, targetSize);
+          ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
+          const webp = canvas.toDataURL('image/webp', quality);
+          if (webp.startsWith('data:image/webp')) {
+            return webp;
+          }
+          return canvas.toDataURL('image/jpeg', quality);
+        };
+
+        try {
+          let result = drawAtSize(160, 0.82);
+          if (result.length > 54000) {
+            result = drawAtSize(128, 0.72);
+          }
+          if (result.length > 54000) {
+            result = drawAtSize(96, 0.65);
+          }
+          resolve(result);
+        } catch (err) {
+          reject(err);
         }
-        const scale = Math.max(size / img.width, size / img.height);
-        const drawW = img.width * scale;
-        const drawH = img.height * scale;
-        const offsetX = (size - drawW) / 2;
-        const offsetY = (size - drawH) / 2;
-        ctx.clearRect(0, 0, size, size);
-        ctx.drawImage(img, offsetX, offsetY, drawW, drawH);
-        const webp = canvas.toDataURL('image/webp', 0.86);
-        resolve(webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/png'));
       };
       img.src = String(reader.result);
     };

@@ -1,4 +1,10 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {
+  onAuthStateChanged,
+  signInWithPopup,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import {ArrowUpDown, Search, X} from 'lucide-react';
 import {AppCard} from './components/AppCard';
 import {AppDetailModal} from './components/AppDetailModal';
@@ -6,6 +12,16 @@ import {OfflineIndicator} from './components/OfflineIndicator';
 import {OwnerPasswordModal} from './components/OwnerPasswordModal';
 import {OwnerPublishDrawer} from './components/OwnerPublishDrawer';
 import {PWAInstallButton} from './components/PWAInstallButton';
+import {auth, googleProvider} from './firebase';
+import {
+  checkIsCloudAdmin,
+  createCloudApp,
+  deleteCloudApp,
+  incrementCloudDownload,
+  submitCloudRating,
+  subscribePublishedApps,
+  type CreateCloudAppInput,
+} from './services/appsService';
 import {
   APP_CATEGORIES,
   STORAGE_KEYS,
@@ -113,22 +129,62 @@ const FALLBACK_STARTER_APPS: StoreApp[] = [
   },
 ];
 
-function readLocalApps(): StoreApp[] | null {
+function readLocalRatings(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.RATINGS);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function readLocalDownloads(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEYS.DOWNLOADS);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function readLegacyLocalUploads(): StoreApp[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEYS.APPS);
-    if (!raw) return null;
+    if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as StoreApp[]) : null;
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as StoreApp[]).filter((item) => item.uploadedByMe);
   } catch {
-    return null;
+    return [];
   }
 }
 
 export default function App() {
-  const [apps, setApps] = useState<StoreApp[]>(
-    () => readLocalApps() || FALLBACK_STARTER_APPS,
+  const [cloudApps, setCloudApps] = useState<StoreApp[]>([]);
+  const [cloudLoaded, setCloudLoaded] = useState(false);
+  const [starterApps, setStarterApps] = useState<StoreApp[]>(
+    FALLBACK_STARTER_APPS,
   );
-  const [loadingCatalog, setLoadingCatalog] = useState(true);
+  const [legacyLocalApps, setLegacyLocalApps] = useState<StoreApp[]>(() =>
+    readLegacyLocalUploads(),
+  );
+
+  const [localRatings, setLocalRatings] = useState<Record<string, number>>(() =>
+    readLocalRatings(),
+  );
+  const [localDownloadOffsets, setLocalDownloadOffsets] = useState<
+    Record<string, number>
+  >(() => readLocalDownloads());
+
+  // Firebase Auth state
+  const [user, setUser] = useState<User | null>(null);
+  const [isCloudAdmin, setIsCloudAdmin] = useState(false);
+  const [authLoading, setAuthLoading] = useState(true);
+
   const [searchQuery, setSearchQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<AppCategory>('All');
   const [sortBy, setSortBy] = useState<SortOption>('popular');
@@ -150,84 +206,74 @@ export default function App() {
     }, 2600);
   }, []);
 
-  const persistApps = useCallback(
-    (nextApps: StoreApp[]) => {
-      setApps(nextApps);
-      try {
-        localStorage.setItem(STORAGE_KEYS.APPS, JSON.stringify(nextApps));
-      } catch {
-        showToast('Storage is full. Try a smaller logo or sync to GitHub.');
-      }
-    },
-    [showToast],
-  );
-
-  const loadCatalogFromServer = useCallback(
-    async (replaceLocal = false) => {
-      try {
-        const res = await fetch('/apps.json', {cache: 'no-cache'});
-        if (!res.ok) throw new Error('Catalog unavailable');
-        const remoteApps = (await res.json()) as StoreApp[];
-        if (!Array.isArray(remoteApps) || remoteApps.length === 0) return;
-
-        if (replaceLocal) {
-          persistApps(remoteApps);
-          return;
-        }
-
-        const local = readLocalApps();
-        if (!local) {
-          persistApps(remoteApps);
-          return;
-        }
-
-        // Merge: preserve locally uploaded apps & user ratings while pulling new GitHub releases
-        const localById = new Map(local.map((item) => [item.id, item]));
-        const remoteById = new Map(remoteApps.map((item) => [item.id, item]));
-
-        const mergedRemote = remoteApps.map((remoteItem) => {
-          const existing = localById.get(remoteItem.id);
-          if (!existing) return remoteItem;
-          return {
-            ...remoteItem,
-            myRating: existing.myRating,
-            ratingAvg: existing.myRating ? existing.ratingAvg : remoteItem.ratingAvg,
-            ratingTotal: existing.myRating
-              ? existing.ratingTotal
-              : remoteItem.ratingTotal,
-            ratingVotes: existing.myRating
-              ? existing.ratingVotes
-              : remoteItem.ratingVotes,
-            downloadCount: Math.max(
-              remoteItem.downloadCount || 0,
-              existing.downloadCount || 0,
-            ),
-          };
-        });
-
-        const localOnly = local.filter(
-          (item) => item.uploadedByMe && !remoteById.has(item.id),
-        );
-
-        const combined = [...localOnly, ...mergedRemote];
-        setApps(combined);
-        try {
-          localStorage.setItem(STORAGE_KEYS.APPS, JSON.stringify(combined));
-        } catch {
-          // Ignore quota issues on silent merge
-        }
-      } catch {
-        // Fallback to localStorage or bundled starter apps cleanly when offline
-      } finally {
-        setLoadingCatalog(false);
-      }
-    },
-    [persistApps],
-  );
-
+  // Listen to Firebase Auth state
   useEffect(() => {
-    void loadCatalogFromServer(false);
-  }, [loadCatalogFromServer]);
+    const unsubscribe = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      const admin = await checkIsCloudAdmin(nextUser);
+      setIsCloudAdmin(admin);
+      setAuthLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // Subscribe to real-time published apps in Firebase Firestore across all browsers/devices
+  useEffect(() => {
+    const unsubscribe = subscribePublishedApps(
+      (liveApps) => {
+        setCloudApps(liveApps);
+        setCloudLoaded(true);
+      },
+      () => {
+        setCloudLoaded(true);
+      },
+    );
+    return () => unsubscribe();
+  }, []);
+
+  // Load fallback starter catalog from /apps.json if Firestore has no apps yet
+  useEffect(() => {
+    let active = true;
+    fetch('/apps.json', {cache: 'no-cache'})
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && Array.isArray(data) && data.length > 0) {
+          setStarterApps(data as StoreApp[]);
+        }
+      })
+      .catch(() => {
+        // Use built-in FALLBACK_STARTER_APPS silently
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Compute displayed catalog: live Firestore apps take priority so every browser stays 100% synced
+  const cloudIdSet = useMemo(
+    () => new Set(cloudApps.map((a) => a.id)),
+    [cloudApps],
+  );
+
+  const unmigratedLocalApps = useMemo(
+    () => legacyLocalApps.filter((item) => !cloudIdSet.has(item.id)),
+    [legacyLocalApps, cloudIdSet],
+  );
+
+  const apps = useMemo(() => {
+    const baseList = cloudApps.length > 0 ? cloudApps : starterApps;
+    return baseList.map((item) => {
+      const myRating = localRatings[item.id];
+      const extraDownloads = localDownloadOffsets[item.id] || 0;
+      const isCloudItem = cloudIdSet.has(item.id);
+      return {
+        ...item,
+        myRating: myRating ?? item.myRating,
+        downloadCount:
+          Number(item.downloadCount || 0) + (isCloudItem ? 0 : extraDownloads),
+      };
+    });
+  }, [cloudApps, starterApps, localRatings, localDownloadOffsets, cloudIdSet]);
 
   // Open deep-linked app (?app=id-or-name) if present in URL
   useEffect(() => {
@@ -268,7 +314,9 @@ export default function App() {
   useEffect(() => {
     const isEditable = (target: EventTarget | null): boolean => {
       if (!(target instanceof HTMLElement)) return false;
-      return Boolean(target.closest('input, textarea, [contenteditable="true"]'));
+      return Boolean(
+        target.closest('input, textarea, [contenteditable="true"]'),
+      );
     };
 
     const handleCopy = (e: ClipboardEvent) => {
@@ -291,38 +339,146 @@ export default function App() {
     };
   }, []);
 
+  const handleSignInGoogle = useCallback(async () => {
+    const cred = await signInWithPopup(auth, googleProvider);
+    const admin = await checkIsCloudAdmin(cred.user);
+    setIsCloudAdmin(admin);
+    if (admin) {
+      showToast('Connected as Nox Store Owner!');
+    } else {
+      showToast('Signed in, but this account is not the store owner.');
+    }
+  }, [showToast]);
+
+  const handleSignOutGoogle = useCallback(async () => {
+    await signOut(auth);
+    setIsCloudAdmin(false);
+    showToast('Signed out.');
+  }, [showToast]);
+
+  const handlePublishCloudApp = useCallback(
+    async (input: CreateCloudAppInput) => {
+      if (!user || !isCloudAdmin) {
+        throw new Error('Owner Google Sign-In လိုအပ်ပါသည်။');
+      }
+      await createCloudApp(input, user.uid);
+    },
+    [user, isCloudAdmin],
+  );
+
+  const handleDeleteCloudApp = useCallback(
+    async (appId: string) => {
+      if (!user || !isCloudAdmin) {
+        throw new Error('Owner Google Sign-In လိုအပ်ပါသည်။');
+      }
+      await deleteCloudApp(appId);
+      if (selectedAppId === appId) {
+        setSelectedAppId(null);
+      }
+    },
+    [user, isCloudAdmin, selectedAppId],
+  );
+
+  const handleSyncLocalAppsToCloud = useCallback(async () => {
+    if (!user || !isCloudAdmin) {
+      throw new Error('Owner Google Sign-In လိုအပ်ပါသည်။');
+    }
+    let uploaded = 0;
+    for (const localApp of unmigratedLocalApps) {
+      await createCloudApp(
+        {
+          id: localApp.id,
+          name: localApp.name,
+          description: localApp.description,
+          category: localApp.category,
+          version: localApp.version,
+          size: localApp.size,
+          logo: localApp.logo,
+          url: localApp.url,
+          ratingAvg: localApp.ratingAvg,
+          ratingTotal: localApp.ratingTotal,
+          ratingVotes: localApp.ratingVotes,
+          downloadCount: localApp.downloadCount,
+        },
+        user.uid,
+      );
+      uploaded += 1;
+    }
+    setLegacyLocalApps([]);
+    try {
+      localStorage.removeItem(STORAGE_KEYS.APPS);
+    } catch {
+      // Ignore storage cleanup errors
+    }
+    return uploaded;
+  }, [user, isCloudAdmin, unmigratedLocalApps]);
+
   const handleRateApp = useCallback(
     (appId: string, score: number) => {
-      const next = apps.map((item) => {
-        if (item.id !== appId) return item;
-        const prevMine = Number(item.myRating || 0);
-        const nextTotal = Number(item.ratingTotal || 0) + score - prevMine;
-        const nextVotes = Number(item.ratingVotes || 0) + (prevMine ? 0 : 1);
-        const nextAvg = nextVotes > 0 ? nextTotal / nextVotes : score;
-        return {
-          ...item,
-          ratingTotal: nextTotal,
-          ratingVotes: nextVotes,
-          ratingAvg: nextAvg,
-          myRating: score,
-        };
-      });
-      persistApps(next);
+      const prevMine = localRatings[appId] || 0;
+      const nextRatings = {...localRatings, [appId]: score};
+      setLocalRatings(nextRatings);
+      try {
+        localStorage.setItem(STORAGE_KEYS.RATINGS, JSON.stringify(nextRatings));
+      } catch {
+        // Ignore quota errors
+      }
+
+      const targetApp = cloudApps.find((item) => item.id === appId);
+      if (targetApp && user && user.emailVerified) {
+        void submitCloudRating(targetApp, user.uid, score, prevMine).catch(
+          () => {
+            // Local rating already recorded cleanly
+          },
+        );
+      } else if (!targetApp) {
+        setStarterApps((prev) =>
+          prev.map((item) => {
+            if (item.id !== appId) return item;
+            const nextTotal = Number(item.ratingTotal || 0) + score - prevMine;
+            const nextVotes =
+              Number(item.ratingVotes || 0) + (prevMine ? 0 : 1);
+            const nextAvg = nextVotes > 0 ? nextTotal / nextVotes : score;
+            return {
+              ...item,
+              ratingTotal: nextTotal,
+              ratingVotes: nextVotes,
+              ratingAvg: nextAvg,
+            };
+          }),
+        );
+      }
+
       showToast(`Thanks for rating ${score} stars!`);
     },
-    [apps, persistApps, showToast],
+    [localRatings, cloudApps, user, showToast],
   );
 
   const handleDownloadApp = useCallback(
     (appId: string) => {
-      const next = apps.map((item) =>
-        item.id === appId
-          ? {...item, downloadCount: Number(item.downloadCount || 0) + 1}
-          : item,
-      );
-      persistApps(next);
+      const targetCloud = cloudApps.find((item) => item.id === appId);
+      if (targetCloud && user && user.emailVerified) {
+        void incrementCloudDownload(targetCloud).catch(() => {
+          // Non-blocking download metric update
+        });
+        return;
+      }
+
+      const nextOffsets = {
+        ...localDownloadOffsets,
+        [appId]: (localDownloadOffsets[appId] || 0) + 1,
+      };
+      setLocalDownloadOffsets(nextOffsets);
+      try {
+        localStorage.setItem(
+          STORAGE_KEYS.DOWNLOADS,
+          JSON.stringify(nextOffsets),
+        );
+      } catch {
+        // Ignore quota errors
+      }
     },
-    [apps, persistApps],
+    [cloudApps, user, localDownloadOffsets],
   );
 
   const handleCopyLink = useCallback(
@@ -338,23 +494,6 @@ export default function App() {
       }
     },
     [showToast],
-  );
-
-  const handleAddApp = useCallback(
-    (newApp: StoreApp) => {
-      persistApps([newApp, ...apps]);
-    },
-    [apps, persistApps],
-  );
-
-  const handleDeleteApp = useCallback(
-    (appId: string) => {
-      persistApps(apps.filter((item) => item.id !== appId));
-      if (selectedAppId === appId) {
-        setSelectedAppId(null);
-      }
-    },
-    [apps, persistApps, selectedAppId],
   );
 
   const filteredApps = useMemo(() => {
@@ -557,7 +696,7 @@ export default function App() {
 
         {/* Applications Grid */}
         <section aria-label="Application catalog" className="mt-6">
-          {loadingCatalog && apps.length === 0 ? (
+          {!cloudLoaded && apps.length === 0 ? (
             <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
               {[1, 2, 3, 4, 5, 6].map((n) => (
                 <div
@@ -605,7 +744,10 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t border-[#1a2438] bg-[#070c16]">
         <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-3 px-4 py-7 text-xs text-[#8492ad] sm:flex-row sm:px-6">
-          <p>© {new Date().getFullYear()} Nox Store. Dedicated application storefront.</p>
+          <p>
+            © {new Date().getFullYear()} Nox Store. Dedicated application
+            storefront.
+          </p>
           <div className="flex items-center gap-5">
             <a href="#discover" className="hover:text-white transition-colors">
               Discover
@@ -641,11 +783,17 @@ export default function App() {
 
       <OwnerPublishDrawer
         open={drawerOpen}
-        apps={apps}
+        user={user}
+        isCloudAdmin={isCloudAdmin}
+        authLoading={authLoading}
+        cloudApps={cloudApps}
+        localOnlyApps={unmigratedLocalApps}
         onClose={() => setDrawerOpen(false)}
-        onAddApp={handleAddApp}
-        onDeleteApp={handleDeleteApp}
-        onReloadFromServer={() => loadCatalogFromServer(true)}
+        onSignInGoogle={handleSignInGoogle}
+        onSignOutGoogle={handleSignOutGoogle}
+        onPublishCloudApp={handlePublishCloudApp}
+        onDeleteCloudApp={handleDeleteCloudApp}
+        onSyncLocalAppsToCloud={handleSyncLocalAppsToCloud}
         onToast={showToast}
       />
 

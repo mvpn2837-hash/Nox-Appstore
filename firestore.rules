@@ -1,0 +1,265 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global hardened primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'sibanban55@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidCategory(category) {
+      return category in [
+        'Productivity',
+        'AI & Tools',
+        'Media',
+        'Finance',
+        'Lifestyle',
+        'Utilities'
+      ];
+    }
+
+    function isValidUrlOrEmpty(url) {
+      return url is string &&
+        url.size() <= 1000 &&
+        (url.size() == 0 || url.matches('^https?://.*$'));
+    }
+
+    function isValidLogo(logo) {
+      return logo is string &&
+        logo.size() <= 60000 &&
+        (
+          logo.size() == 0 ||
+          logo.matches('^https?://.*$') ||
+          logo.matches('^data:image/(webp|png|jpeg|jpg);base64,.*$')
+        );
+    }
+
+    // Pillar 2: Validation Blueprint for StoreApp
+    function isValidStoreApp(data) {
+      return data.keys().hasAll([
+          'name',
+          'description',
+          'category',
+          'version',
+          'size',
+          'logo',
+          'url',
+          'ratingAvg',
+          'ratingTotal',
+          'ratingVotes',
+          'downloadCount',
+          'published',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'name',
+          'description',
+          'category',
+          'version',
+          'size',
+          'logo',
+          'url',
+          'ratingAvg',
+          'ratingTotal',
+          'ratingVotes',
+          'downloadCount',
+          'published',
+          'createdBy',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+        data.description is string && data.description.size() <= 240 &&
+        data.category is string && isValidCategory(data.category) &&
+        data.version is string && data.version.size() >= 1 && data.version.size() <= 24 &&
+        data.size is string && data.size.size() >= 1 && data.size.size() <= 24 &&
+        isValidLogo(data.logo) &&
+        isValidUrlOrEmpty(data.url) &&
+        data.ratingAvg is number && data.ratingAvg >= 0 && data.ratingAvg <= 5 &&
+        data.ratingTotal is number && data.ratingTotal >= 0 &&
+        data.ratingVotes is number && data.ratingVotes >= 0 &&
+        data.downloadCount is number && data.downloadCount >= 0 &&
+        data.published is bool &&
+        isValidId(data.createdBy) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Pillar 2: Validation Blueprint for AppRating
+    function isValidRating(data) {
+      return data.keys().hasAll(['appId', 'userId', 'score', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['appId', 'userId', 'score', 'createdAt', 'updatedAt']) &&
+        isValidId(data.appId) &&
+        isValidId(data.userId) &&
+        data.score is number && data.score >= 1 && data.score <= 5 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Pillar 2: Validation Blueprint for AdminMember
+    function isValidAdminMember(data) {
+      return data.keys().hasAll(['role', 'addedBy', 'createdAt']) &&
+        data.keys().hasOnly(['role', 'addedBy', 'createdAt']) &&
+        data.role is string && data.role == 'admin' &&
+        isValidId(data.addedBy) &&
+        data.createdAt is timestamp;
+    }
+
+    // Collection: /apps/{appId}
+    match /apps/{appId} {
+      allow get: if isValidId(appId) && (existing().published == true || isAdmin());
+      allow list: if resource.data.published == true || isBootstrapAdmin();
+
+      allow create: if isVerifiedUser() &&
+        isValidId(appId) &&
+        isValidStoreApp(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        isAdmin();
+
+      allow update: if isVerifiedUser() &&
+        isValidId(appId) &&
+        isValidStoreApp(incoming()) &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Admin metadata management
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name',
+              'description',
+              'category',
+              'version',
+              'size',
+              'logo',
+              'url',
+              'published',
+              'updatedAt'
+            ]) &&
+            isAdmin()
+          ) ||
+          // Action 2: Verified user single download increment
+          (
+            existing().published == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'downloadCount',
+              'updatedAt'
+            ]) &&
+            incoming().downloadCount == existing().downloadCount + 1
+          ) ||
+          // Action 3: Verified user atomic rating aggregate update
+          (
+            existing().published == true &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'ratingTotal',
+              'ratingVotes',
+              'ratingAvg',
+              'updatedAt'
+            ]) &&
+            incoming().ratingVotes >= existing().ratingVotes &&
+            incoming().ratingVotes <= existing().ratingVotes + 1 &&
+            incoming().ratingTotal >= 0 &&
+            incoming().ratingTotal <= existing().ratingTotal + 5 &&
+            existsAfter(/databases/$(database)/documents/apps/$(appId)/ratings/$(request.auth.uid))
+          )
+        );
+
+      allow delete: if isVerifiedUser() && isValidId(appId) && isAdmin();
+
+      // Subcollection: /apps/{appId}/ratings/{ratingUserId}
+      match /ratings/{ratingUserId} {
+        allow get: if isVerifiedUser() &&
+          isValidId(appId) &&
+          isValidId(ratingUserId) &&
+          (request.auth.uid == ratingUserId || isAdmin());
+
+        allow list: if isVerifiedUser() &&
+          (resource.data.userId == request.auth.uid || isBootstrapAdmin());
+
+        allow create: if isVerifiedUser() &&
+          isValidId(appId) &&
+          isValidId(ratingUserId) &&
+          request.auth.uid == ratingUserId &&
+          isValidRating(incoming()) &&
+          incoming().appId == appId &&
+          incoming().userId == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          exists(/databases/$(database)/documents/apps/$(appId)) &&
+          get(/databases/$(database)/documents/apps/$(appId)).data.published == true;
+
+        allow update: if isVerifiedUser() &&
+          isValidId(appId) &&
+          isValidId(ratingUserId) &&
+          request.auth.uid == ratingUserId &&
+          isValidRating(incoming()) &&
+          incoming().appId == existing().appId &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['score', 'updatedAt']) &&
+          exists(/databases/$(database)/documents/apps/$(appId));
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(appId) &&
+          isValidId(ratingUserId) &&
+          (request.auth.uid == ratingUserId || isAdmin());
+      }
+    }
+
+    // Collection: /admins/{adminUid}
+    match /admins/{adminUid} {
+      allow get: if isVerifiedUser() &&
+        isValidId(adminUid) &&
+        (request.auth.uid == adminUid || isAdmin());
+
+      allow list: if isBootstrapAdmin() && resource.data.role == 'admin';
+
+      allow create: if isVerifiedUser() &&
+        isValidId(adminUid) &&
+        isValidAdminMember(incoming()) &&
+        incoming().addedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser() && isValidId(adminUid) && isAdmin();
+    }
+  }
+}

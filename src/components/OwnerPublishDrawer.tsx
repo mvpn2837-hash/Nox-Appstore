@@ -1,15 +1,18 @@
 import React, {useEffect, useRef, useState} from 'react';
+import type {User} from 'firebase/auth';
 import {
   CloudUpload,
   Download,
   ExternalLink,
   FolderGit2,
   History,
+  LogIn,
+  LogOut,
   Plus,
-  RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
+import {BOOTSTRAP_ADMIN_EMAIL} from '../firebase';
 import {
   APP_CATEGORIES,
   STORAGE_KEYS,
@@ -22,17 +25,23 @@ import {
   downloadAppsJsonFile,
   normalizeApkDownloadUrl,
   publishAppsToGitHub,
-  slugifyAppName,
   uploadLogoToImgBB,
 } from '../utils/storeUtils';
+import {BLUEPRINT_LIMITS, type CreateCloudAppInput} from '../services/appsService';
 
 interface OwnerPublishDrawerProps {
   open: boolean;
-  apps: StoreApp[];
+  user: User | null;
+  isCloudAdmin: boolean;
+  authLoading: boolean;
+  cloudApps: StoreApp[];
+  localOnlyApps: StoreApp[];
   onClose: () => void;
-  onAddApp: (app: StoreApp) => void;
-  onDeleteApp: (appId: string) => void;
-  onReloadFromServer: () => Promise<void>;
+  onSignInGoogle: () => Promise<void>;
+  onSignOutGoogle: () => Promise<void>;
+  onPublishCloudApp: (input: CreateCloudAppInput) => Promise<void>;
+  onDeleteCloudApp: (appId: string) => Promise<void>;
+  onSyncLocalAppsToCloud: () => Promise<number>;
   onToast: (message: string) => void;
 }
 
@@ -47,11 +56,17 @@ const DEFAULT_SYNC_CONFIG: GitHubSyncConfig = {
 
 export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
   open,
-  apps,
+  user,
+  isCloudAdmin,
+  authLoading,
+  cloudApps,
+  localOnlyApps,
   onClose,
-  onAddApp,
-  onDeleteApp,
-  onReloadFromServer,
+  onSignInGoogle,
+  onSignOutGoogle,
+  onPublishCloudApp,
+  onDeleteCloudApp,
+  onSyncLocalAppsToCloud,
   onToast,
 }) => {
   const [activeTab, setActiveTab] = useState<DrawerTab>('publish');
@@ -68,6 +83,9 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
   const [logoPreview, setLogoPreview] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [formStatus, setFormStatus] = useState('');
+  const [signingIn, setSigningIn] = useState(false);
+  const [migratingLocal, setMigratingLocal] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // History inline delete confirmation
@@ -145,10 +163,45 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
     }
   };
 
+  const handleSignInClick = async () => {
+    setSigningIn(true);
+    setFormStatus('');
+    try {
+      await onSignInGoogle();
+    } catch (err) {
+      setFormStatus(
+        `Sign-in မအောင်မြင်ပါ: ${err instanceof Error ? err.message : 'Try again.'}`,
+      );
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleMigrateLocal = async () => {
+    setMigratingLocal(true);
+    try {
+      const count = await onSyncLocalAppsToCloud();
+      onToast(`${count} apps uploaded to Cloud Database!`);
+    } catch (err) {
+      setFormStatus(
+        `Cloud sync မအောင်မြင်ပါ: ${err instanceof Error ? err.message : 'Error'}`,
+      );
+    } finally {
+      setMigratingLocal(false);
+    }
+  };
+
   const handlePublishSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedName = name.trim();
     const trimmedDesc = description.trim();
+
+    if (!isCloudAdmin) {
+      setFormStatus(
+        'Cloud Database သို့ တင်ရန် အပေါ်က "Sign in with Google" ကို အရင်နှိပ်ပြီး Owner Account ဝင်ပေးပါ။',
+      );
+      return;
+    }
 
     if (!trimmedName) {
       setFormStatus('Application name ထည့်ပေးပါ။');
@@ -177,7 +230,8 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
     try {
       let logoUrl = '';
       if (logoFile) {
-        const envKey = (import.meta.env.VITE_IMGBB_API_KEY as string | undefined) || '';
+        const envKey =
+          (import.meta.env.VITE_IMGBB_API_KEY as string | undefined) || '';
         const imgbbKey = (syncConfig.imgbbApiKey || envKey).trim();
         if (imgbbKey) {
           setFormStatus('Logo ကို ImgBB သို့ တင်နေသည်။ ခဏစောင့်ပါ…');
@@ -188,9 +242,8 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
         }
       }
 
-      const today = new Date().toISOString().slice(0, 10);
-      const newApp: StoreApp = {
-        id: `${slugifyAppName(trimmedName)}-${Date.now().toString(36)}`,
+      setFormStatus('Cloud Database သို့ တင်နေပါသည်။…');
+      await onPublishCloudApp({
         name: trimmedName,
         description: trimmedDesc || 'Android application available on Nox Store.',
         category,
@@ -198,20 +251,13 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
         size: size.trim() || '15 MB',
         logo: logoUrl,
         url: normalizedUrl,
-        ratingAvg: 0,
-        ratingTotal: 0,
-        ratingVotes: 0,
-        downloadCount: 0,
-        uploadedByMe: true,
-        updatedAt: today,
-      };
+      });
 
-      onAddApp(newApp);
       resetPublishForm();
       setFormStatus(
-        'အောင်မြင်ပါပြီ။ Nox Store ထဲမှာ App ပေါ်လာပါပြီ။ GitHub Sync tab မှ live တင်နိုင်ပါသည်။',
+        'အောင်မြင်ပါပြီ။ ဘယ် browser၊ ဘယ်ဖုန်းကနေမဆို ချက်ချင်းမြင်ရပါပြီ။',
       );
-      onToast(`${trimmedName} added to Nox Store.`);
+      onToast(`${trimmedName} published live to all browsers!`);
     } catch (err) {
       setFormStatus(
         `အမှား: ${err instanceof Error ? err.message : 'Upload မအောင်မြင်ပါ။'}`,
@@ -221,16 +267,31 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
     }
   };
 
+  const handleDeleteCloudClick = async (app: StoreApp) => {
+    setDeletingId(app.id);
+    try {
+      await onDeleteCloudApp(app.id);
+      setConfirmDeleteId(null);
+      onToast(`${app.name} deleted from Nox Store.`);
+    } catch (err) {
+      setFormStatus(
+        `ဖျက်၍မရပါ: ${err instanceof Error ? err.message : 'Permission error'}`,
+      );
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const handleGitHubSync = async (e: React.FormEvent) => {
     e.preventDefault();
     setSyncing(true);
     setSyncMessage('public/apps.json ကို GitHub သို့ တင်နေပါသည်။…');
     setLastCommitUrl('');
     try {
-      const result = await publishAppsToGitHub(syncConfig, apps);
+      const result = await publishAppsToGitHub(syncConfig, cloudApps);
       setLastCommitUrl(result.commitUrl);
       setSyncMessage(
-        'GitHub သို့ အောင်မြင်စွာ တင်ပြီးပါပြီ။ Netlify က စက္ကန့်ပိုင်းအတွင်း auto-deploy လုပ်ပေးပါမည်။',
+        'GitHub သို့ အောင်မြင်စွာ တင်ပြီးပါပြီ။ Netlify က auto-deploy လုပ်ပေးပါမည်။',
       );
       onToast('Catalog synced to GitHub!');
     } catch (err) {
@@ -282,6 +343,94 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
           </button>
         </div>
 
+        {/* Cloud Auth Status Bar */}
+        <div className="border-b border-[#202c44] bg-[#0b1323] px-6 py-3.5">
+          {authLoading ? (
+            <p className="text-xs text-[#9aa7bf]">Checking cloud session…</p>
+          ) : isCloudAdmin && user ? (
+            <div className="flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold text-emerald-300">
+                  Cloud Database Connected
+                </div>
+                <div className="truncate font-mono text-[11px] text-[#9aa7bf]">
+                  {user.email}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => void onSignOutGoogle()}
+                className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-[#35415d] bg-[#1a253b] px-3 text-xs font-medium text-[#dbe2f2] transition-colors hover:bg-[#23314d] cursor-pointer"
+              >
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Sign out</span>
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              <p className="text-xs leading-relaxed text-[#cfd7e6]">
+                {user ? (
+                  <>
+                    Signed in as{' '}
+                    <span className="font-mono text-[#ffb4c4]">
+                      {user.email}
+                    </span>
+                    . Owner publish permission သည်{' '}
+                    <span className="font-mono text-[#b9a8ff]">
+                      {BOOTSTRAP_ADMIN_EMAIL}
+                    </span>{' '}
+                    အကောင့်အတွက်ဖြစ်ပါသည်။
+                  </>
+                ) : (
+                  'ဘယ် browser မှာမဆို မြင်ရအောင် Owner Google Account ဖြင့် Sign in ဝင်ပြီး Cloud Database သို့ တိုက်ရိုက်တင်ပါ။'
+                )}
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={signingIn}
+                  onClick={handleSignInClick}
+                  className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-2 rounded-xl bg-[#895cff] px-4 text-xs font-semibold text-white transition-colors hover:bg-[#7748f5] disabled:opacity-60 cursor-pointer"
+                >
+                  <LogIn className="h-4 w-4" aria-hidden="true" />
+                  <span>
+                    {signingIn
+                      ? 'Signing in…'
+                      : user
+                        ? 'Switch Google Account'
+                        : 'Sign in with Google'}
+                  </span>
+                </button>
+                {user && (
+                  <button
+                    type="button"
+                    onClick={() => void onSignOutGoogle()}
+                    className="min-h-[40px] rounded-xl border border-[#35415d] bg-[#1a253b] px-3 text-xs font-medium text-[#dbe2f2] hover:bg-[#23314d] cursor-pointer"
+                  >
+                    Sign out
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {isCloudAdmin && localOnlyApps.length > 0 && (
+            <div className="mt-3 flex items-center justify-between gap-2 rounded-xl border border-[#3a3260] bg-[#161c33] px-3 py-2">
+              <span className="text-xs text-[#d6ceff]">
+                အရင် local မှာတင်ထားတဲ့ app ({localOnlyApps.length}) ခုရှိနေပါတယ်
+              </span>
+              <button
+                type="button"
+                disabled={migratingLocal}
+                onClick={handleMigrateLocal}
+                className="min-h-[32px] shrink-0 rounded-lg bg-[#895cff] px-3 text-xs font-semibold text-white hover:bg-[#7748f5] disabled:opacity-60 cursor-pointer"
+              >
+                {migratingLocal ? 'Syncing…' : 'Upload to Cloud'}
+              </button>
+            </div>
+          )}
+        </div>
+
         {/* Segmented tabs */}
         <div className="px-6 pt-4">
           <div className="grid grid-cols-3 gap-1 rounded-xl border border-[#24314a] bg-[#0a1120] p-1">
@@ -307,7 +456,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
               }`}
             >
               <History className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Catalog ({apps.length})</span>
+              <span>Cloud ({cloudApps.length})</span>
             </button>
             <button
               type="button"
@@ -319,7 +468,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
               }`}
             >
               <FolderGit2 className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>GitHub Sync</span>
+              <span>Backup / API</span>
             </button>
           </div>
         </div>
@@ -333,7 +482,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                   <span>Application name</span>
                   <input
                     required
-                    maxLength={50}
+                    maxLength={BLUEPRINT_LIMITS.NAME_MAX}
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     placeholder="e.g. MiYo AI"
@@ -364,7 +513,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
               <label className="block space-y-1.5 text-xs font-medium text-[#c5cee0]">
                 <span>Short description</span>
                 <input
-                  maxLength={140}
+                  maxLength={BLUEPRINT_LIMITS.DESCRIPTION_MAX}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder="What does this application do?"
@@ -376,7 +525,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                 <label className="block space-y-1.5 text-xs font-medium text-[#c5cee0]">
                   <span>Version</span>
                   <input
-                    maxLength={20}
+                    maxLength={BLUEPRINT_LIMITS.VERSION_MAX}
                     value={version}
                     onChange={(e) => setVersion(e.target.value)}
                     placeholder="1.0.0"
@@ -387,7 +536,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                 <label className="block space-y-1.5 text-xs font-medium text-[#c5cee0]">
                   <span>File size</span>
                   <input
-                    maxLength={20}
+                    maxLength={BLUEPRINT_LIMITS.SIZE_MAX}
                     value={size}
                     onChange={(e) => setSize(e.target.value)}
                     placeholder="18.4 MB"
@@ -401,6 +550,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                 <input
                   type="url"
                   required
+                  maxLength={BLUEPRINT_LIMITS.URL_MAX}
                   value={downloadLink}
                   onChange={(e) => setDownloadLink(e.target.value)}
                   placeholder="https://drive.google.com/file/d/... or https://github.com/.../releases/download/..."
@@ -422,8 +572,8 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                   className="w-full rounded-xl border border-[#29364e] bg-[#0a1222] px-3 py-2.5 text-xs text-[#c5cee0] file:mr-3 file:rounded-lg file:border-0 file:bg-[#202b43] file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-white hover:file:bg-[#2a3857]"
                 />
                 <span className="block text-[11px] leading-relaxed text-[#8492ad]">
-                  PNG, JPG, WEBP ပုံရွေးနိုင်ပါသည်။ ImgBB key မထည့်ထားလျှင်
-                  အလိုအလျောက် optimize လုပ်ပြီး ထည့်သွင်းပေးပါမည်။
+                  PNG, JPG, WEBP ပုံရွေးနိုင်ပါသည်။ Cloud Database ထဲသို့
+                  အလိုအလျောက် optimize လုပ်ပြီး သိမ်းပေးပါမည်။
                 </span>
               </label>
 
@@ -439,7 +589,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                       {logoFile?.name}
                     </div>
                     <div className="text-[11px] text-[#8f9db5]">
-                      Ready to publish
+                      Ready to publish to Cloud
                     </div>
                   </div>
                 </div>
@@ -448,10 +598,10 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
               <div className="flex items-center gap-2.5 pt-2">
                 <button
                   type="submit"
-                  disabled={submitting}
-                  className="min-h-[44px] flex-1 rounded-xl bg-[#895cff] px-4 text-sm font-semibold text-white transition-colors hover:bg-[#7748f5] disabled:opacity-60 cursor-pointer"
+                  disabled={submitting || !isCloudAdmin}
+                  className="min-h-[44px] flex-1 rounded-xl bg-[#895cff] px-4 text-sm font-semibold text-white transition-colors hover:bg-[#7748f5] disabled:opacity-50 cursor-pointer"
                 >
-                  {submitting ? 'Publishing…' : 'Upload & Add App'}
+                  {submitting ? 'Publishing…' : 'Upload & Publish Live'}
                 </button>
                 <button
                   type="button"
@@ -475,36 +625,24 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
 
           {activeTab === 'history' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-bold text-[#f5f6fb]">
-                    Published & Local Apps
-                  </h3>
-                  <p className="text-xs text-[#8f9db5]">
-                    {apps.length} applications currently in catalog
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    await onReloadFromServer();
-                    onToast('Reloaded apps from public/apps.json');
-                  }}
-                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#35415d] bg-[#1a253b] px-3 text-xs font-medium text-[#dbe2f2] transition-colors hover:bg-[#23314d] cursor-pointer"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>Reset</span>
-                </button>
+              <div>
+                <h3 className="text-sm font-bold text-[#f5f6fb]">
+                  Live Cloud Applications
+                </h3>
+                <p className="text-xs text-[#8f9db5]">
+                  {cloudApps.length} applications visible across all browsers
+                </p>
               </div>
 
-              {apps.length === 0 ? (
-                <p className="rounded-xl border border-dashed border-[#2c3852] p-6 text-center text-xs text-[#8f9db5]">
-                  No applications in the store yet.
+              {cloudApps.length === 0 ? (
+                <p className="rounded-xl border border-dashed border-[#2c3852] p-6 text-center text-xs leading-relaxed text-[#8f9db5]">
+                  Cloud Database ထဲတွင် App မတင်ရသေးပါ။ Add App tab မှ App အသစ်တင်လိုက်သည်နှင့် ဘယ် browser မှာမဆို မြင်ရပါမည်။
                 </p>
               ) : (
                 <div className="divide-y divide-[#202c44] rounded-xl border border-[#24314a] bg-[#111a2b]">
-                  {apps.map((item) => {
+                  {cloudApps.map((item) => {
                     const confirming = confirmDeleteId === item.id;
+                    const busy = deletingId === item.id;
                     return (
                       <div
                         key={item.id}
@@ -529,7 +667,6 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                           </div>
                           <div className="truncate text-xs text-[#8f9db5]">
                             {item.category} · v{item.version}
-                            {item.uploadedByMe ? ' · Local' : ''}
                           </div>
                         </div>
 
@@ -537,14 +674,11 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() => {
-                                onDeleteApp(item.id);
-                                setConfirmDeleteId(null);
-                                onToast(`${item.name} deleted.`);
-                              }}
-                              className="min-h-[34px] rounded-lg bg-[#8f243a] px-2.5 text-xs font-semibold text-white hover:bg-[#a92b45] cursor-pointer"
+                              disabled={busy || !isCloudAdmin}
+                              onClick={() => void handleDeleteCloudClick(item)}
+                              className="min-h-[34px] rounded-lg bg-[#8f243a] px-2.5 text-xs font-semibold text-white hover:bg-[#a92b45] disabled:opacity-50 cursor-pointer"
                             >
-                              Confirm
+                              {busy ? '…' : 'Confirm'}
                             </button>
                             <button
                               type="button"
@@ -557,9 +691,10 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                         ) : (
                           <button
                             type="button"
+                            disabled={!isCloudAdmin}
                             onClick={() => setConfirmDeleteId(item.id)}
                             aria-label={`Delete ${item.name}`}
-                            className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[#6a3547] bg-[#3b1e2b] px-2.5 text-xs font-medium text-[#ffb4c4] transition-colors hover:bg-[#52273a] cursor-pointer"
+                            className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[#6a3547] bg-[#3b1e2b] px-2.5 text-xs font-medium text-[#ffb4c4] transition-colors hover:bg-[#52273a] disabled:opacity-40 cursor-pointer"
                           >
                             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                             <span>Delete</span>
@@ -577,19 +712,32 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
             <div className="space-y-5">
               <div className="rounded-xl border border-[#2a3752] bg-[#111a2b] p-4">
                 <h3 className="text-sm font-bold text-[#f5f6fb]">
-                  Publish Live to GitHub & Netlify
+                  Optional: ImgBB Key & GitHub Backup
                 </h3>
                 <p className="mt-1 text-xs leading-relaxed text-[#9aa7bf]">
-                  သင့် GitHub repository ထဲက{' '}
-                  <code className="font-mono text-[#b9a8ff]">
-                    public/apps.json
-                  </code>{' '}
-                  ကို တိုက်ရိုက် update လုပ်ပေးမည်ဖြစ်ပြီး Netlify website မှာ
-                  အလိုအလျောက် လူတိုင်းမြင်ရအောင် တက်သွားပါမည်။
+                  App များကို Cloud Database မှာ အလိုအလျောက်သိမ်းပြီးသားဖြစ်ပါသည်။
+                  ImgBB API Key သုံးလိုလျှင် သို့မဟုတ် GitHub သို့ backup
+                  သိမ်းလိုလျှင် ဤနေရာမှ ထည့်နိုင်ပါသည်။
                 </p>
               </div>
 
               <form onSubmit={handleGitHubSync} className="space-y-3.5">
+                <label className="block space-y-1.5 text-xs font-medium text-[#c5cee0]">
+                  <span>Optional: ImgBB API Key (for external logo hosting)</span>
+                  <input
+                    type="password"
+                    value={syncConfig.imgbbApiKey}
+                    onChange={(e) =>
+                      persistSyncConfig({
+                        ...syncConfig,
+                        imgbbApiKey: e.target.value,
+                      })
+                    }
+                    placeholder="Leave empty to use built-in logo optimizer"
+                    className="w-full min-h-[42px] rounded-xl border border-[#29364e] bg-[#0a1222] px-3.5 font-mono text-xs text-white placeholder:text-[#62708c] focus:border-[#895cff] focus:outline-none"
+                  />
+                </label>
+
                 <label className="block space-y-1.5 text-xs font-medium text-[#c5cee0]">
                   <span>GitHub Repository (username/repo)</span>
                   <input
@@ -615,7 +763,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                 </label>
 
                 <label className="block space-y-1.5 text-xs font-medium text-[#c5cee0]">
-                  <span>GitHub Personal Access Token (saved only on this device)</span>
+                  <span>GitHub Personal Access Token</span>
                   <input
                     type="password"
                     value={syncConfig.token}
@@ -627,22 +775,6 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                   />
                 </label>
 
-                <label className="block space-y-1.5 text-xs font-medium text-[#c5cee0]">
-                  <span>Optional: ImgBB API Key (for external logo hosting)</span>
-                  <input
-                    type="password"
-                    value={syncConfig.imgbbApiKey}
-                    onChange={(e) =>
-                      persistSyncConfig({
-                        ...syncConfig,
-                        imgbbApiKey: e.target.value,
-                      })
-                    }
-                    placeholder="Leave empty to use built-in logo optimizer"
-                    className="w-full min-h-[42px] rounded-xl border border-[#29364e] bg-[#0a1222] px-3.5 font-mono text-xs text-white placeholder:text-[#62708c] focus:border-[#895cff] focus:outline-none"
-                  />
-                </label>
-
                 <button
                   type="submit"
                   disabled={syncing}
@@ -650,7 +782,7 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
                 >
                   <CloudUpload className="h-4 w-4" aria-hidden="true" />
                   <span>
-                    {syncing ? 'Syncing to GitHub…' : 'Sync Catalog to GitHub'}
+                    {syncing ? 'Syncing to GitHub…' : 'Backup Catalog to GitHub'}
                   </span>
                 </button>
               </form>
@@ -673,25 +805,16 @@ export const OwnerPublishDrawer: React.FC<OwnerPublishDrawerProps> = ({
               )}
 
               <div className="border-t border-[#202c44] pt-4">
-                <p className="text-xs text-[#9aa7bf]">
-                  Token မသုံးချင်ပါက{' '}
-                  <code className="font-mono text-[#dbe2f2]">apps.json</code>{' '}
-                  ဖိုင်ကို download ဆွဲပြီး GitHub repo ထဲက{' '}
-                  <code className="font-mono text-[#dbe2f2]">
-                    public/apps.json
-                  </code>{' '}
-                  မှာ တိုက်ရိုက် upload တင်နိုင်ပါသည်။
-                </p>
                 <button
                   type="button"
                   onClick={() => {
-                    downloadAppsJsonFile(apps);
-                    onToast('Downloaded apps.json for GitHub upload.');
+                    downloadAppsJsonFile(cloudApps);
+                    onToast('Downloaded apps.json backup.');
                   }}
-                  className="mt-3 inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-[#35415d] bg-[#1a253b] px-4 text-xs font-semibold text-[#eef0ff] transition-colors hover:bg-[#23314d] cursor-pointer"
+                  className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border border-[#35415d] bg-[#1a253b] px-4 text-xs font-semibold text-[#eef0ff] transition-colors hover:bg-[#23314d] cursor-pointer"
                 >
                   <Download className="h-4 w-4" aria-hidden="true" />
-                  <span>Download apps.json for GitHub</span>
+                  <span>Download apps.json backup</span>
                 </button>
               </div>
             </div>
