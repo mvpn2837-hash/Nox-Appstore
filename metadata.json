@@ -1,0 +1,6 @@
+{
+  "name": "Nox Store",
+  "description": "Installable application store web app for discovering, rating, and downloading Android APK apps, built for GitHub and Netlify deployment.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="noxBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#895cff" />
+      <stop offset="100%" stop-color="#35bde8" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="120" fill="url(#noxBg)" />
+  <path
+    d="M256 108 L294 218 L404 256 L294 294 L256 404 L218 294 L108 256 L218 218 Z"
+    fill="#ffffff"
+  />
+</svg>
